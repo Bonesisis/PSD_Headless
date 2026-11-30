@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -315,7 +316,17 @@ class ReviewQueue:
                 os.path.normcase(str(Path(other["output"]) / p)) for p in other.get("packages", [])
             )
         state["packages"] = []
+        shared = sorted({
+            j["delivery"]["package"] for j in state["jobs"]
+            if j["delivery"].get("category") == "Inside"
+            and j["delivery"]["folder"] == j["delivery"]["date"]
+        })
+        if shared:
+            state["dated_packages"] = shared
         for week in weeks:
+            if week in shared:
+                state["packages"].append(week)
+                continue
             for revision in range(1, 1001):
                 package = week if revision == 1 else f"{week}-R{revision:02}"
                 path = root / package
@@ -556,6 +567,7 @@ class ReviewQueue:
                     continue
                 self._publish_file(state, item)
             self._publish_reports(state)
+            self._mirror_dated_packages(state)
             state["status"] = "finished"
             schedule = state["schedule"]
             if schedule.get("every_days") and not state.get("next_id"):
@@ -590,11 +602,38 @@ class ReviewQueue:
             state.update(status="error", error=str(exc))
         self.save(state)
 
+    def _mirror_dated_packages(self, state: dict) -> None:
+        config = self.root / "inside-mirror.json"
+        if not state.get("dated_packages") or not config.is_file():
+            return
+        settings = json.loads(config.read_text(encoding="utf-8-sig"))
+        packages = [
+            p for p in state["dated_packages"] if Path(p).parts[0] in settings["platforms"]
+        ]
+        root = Path(state["output"])
+        files = {}
+        for item in state["results"] + state["package_reports"]:
+            if not item.get("published"):
+                continue
+            relative = Path(item["output"]).relative_to(root)
+            if any(relative.is_relative_to(package) for package in packages):
+                files[relative.as_posix()] = item["sha256"]
+        if not files:
+            return
+        plan = self.root / state["id"] / "inside-mirror-plan.json"
+        plan.write_text(json.dumps({"output": str(root), "files": files}), encoding="utf-8")
+        command = settings["command"]
+        subprocess.run([*command, str(plan)], check=True)
+        state["inside_mirrored_files"] = len(files)
+
     def _claim_packages(self, state: dict) -> None:
         for package in state.get("packages", []):
             root = Path(state["output"]) / package
             if not root.resolve().is_relative_to(Path(state["output"])):
                 raise ValueError("Wochenordner verlässt den Ausgabeordner")
+            if package in state.get("dated_packages", []):
+                root.mkdir(parents=True, exist_ok=True)
+                continue
             if package in state.get("package_claims", []):
                 if not root.is_dir():
                     raise ValueError("Reservierter Wochenordner fehlt")
@@ -654,6 +693,8 @@ class ReviewQueue:
             reports = []
             for package in state["packages"]:
                 for name, content in report_documents(state, package).items():
+                    if package in state.get("dated_packages", []):
+                        name = f"{Path(name).stem}-{state['id']}.json"
                     preview = folder / f"{hashlib.sha256(package.encode()).hexdigest()[:16]}-{name}"
                     with preview.open("x", encoding="utf-8") as stream:
                         json.dump(content, stream, ensure_ascii=False, indent=2)
@@ -671,6 +712,8 @@ class ReviewQueue:
         for report in state["package_reports"]:
             self._publish_file(state, report)
         for package in state["packages"]:
+            if package in state.get("dated_packages", []):
+                continue
             marker = Path(state["output"]) / package / ".pshl-reservation"
             if marker.is_file() and marker.read_text(encoding="utf-8") == state["id"]:
                 marker.unlink()

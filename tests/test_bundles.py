@@ -189,3 +189,32 @@ def test_category_layout_reservation_and_reports(tmp_path):
     state = queue.get(state["id"])
     assert state["status"] == "finished"
     assert (tmp_path / "output" / state["packages"][0] / "manifest.json").exists()
+
+
+def test_inside_publishes_dates_and_mirrors_approved_paths(tmp_path, monkeypatch):
+    queue = ReviewQueue(tmp_path / "state")
+    (queue.root / "inside-mirror.json").write_text(
+        json.dumps({"command": ["mirror"], "platforms": ["Platform"]})
+    )
+    mirrored = []
+
+    def capture(command, check):
+        plan = json.loads(Path(command[-1]).read_text())
+        for relative, sha in plan["files"].items():
+            assert digest(Path(plan["output"]) / relative) == sha
+            mirrored.append(relative)
+
+    monkeypatch.setattr("pshl.queue.subprocess.run", capture)
+    templates = tmp_path / "templates"
+    job = prepared(templates)[0]
+    job["delivery"]["category"] = "Inside"
+    for day, week in [("2026-11-26", 48), ("2026-11-27", 48), ("2026-11-30", 49)]:
+        job["fields"]["date"] = day
+        state = queue.submit([job], templates, tmp_path / "out")
+        queue.tick()
+        queue.decide(state["id"], "approve")
+        queue.tick()
+        assert queue.get(state["id"])["status"] == "finished"
+        package = f"Platform/Inside/VOD_2026-KW{week}"
+        assert any(p.startswith(f"{package}/{day}/") for p in mirrored)
+        assert f"{package}/manifest-{state['id']}.json" in mirrored

@@ -63,6 +63,8 @@ def arrange_exports(exports: list[dict], job: dict) -> list[dict]:
     order_id = f"Auftrag-{number:03}"
     short_title = re.sub(r"[^\w-]+", "-", title, flags=re.UNICODE).strip("-_")
     folder = order_id + ("-" + filename_component(short_title, 55) if short_title else "")
+    if category == "Inside":
+        folder = value
     names = [
         filename_component(e.get("artboard_name") or e.get("artboard", "Canvas").rsplit("/", 1)[-1])
         for e in exports

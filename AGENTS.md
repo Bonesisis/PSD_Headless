@@ -43,6 +43,9 @@ Run tests after each significant change. Verify the dashboard in a browser.
 
 - Use Python type hints for new public APIs where practical; Ruff formatting.
 - No silent font fallback. Invalid or ambiguous targets must be actionable errors.
+- Editable native template delivery must use `Sandbox.save_template` or
+  `python -m pshl finalize-psd`; never publish raw PhotoCraft `doc.save` output.
+  See `docs/psd-template-export.md` for the required text metadata gate and limits.
 - No overwriting inputs or existing outputs. Write rendered files via temporary
   siblings and exclusive destination reservation. Reports use exclusive creation.
 - Review publication copies the exact approved preview bytes with exclusive

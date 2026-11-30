@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -65,17 +66,54 @@ def _filename(name: str) -> str:
     )
 
 
+def _export_paths(files: list[str], directory: str, boards: dict, fmt: str) -> dict[str, str]:
+    """Accept exact legacy names or the CLI's bounded four-digit artboard indices."""
+    names = {_filename(board["name"]) + "." + fmt: selector for selector, board in boards.items()}
+    if len(names) != len(boards) or len(files) != len(boards):
+        raise ValueError("PhotoCraft lieferte unerwartete Artboard-Dateien")
+    result = {}
+    for value in files:
+        path = PurePosixPath(value)
+        if path.parent != PurePosixPath(directory) or ".." in path.parts:
+            raise ValueError("PhotoCraft-Ausgabepfad verlässt den Exportordner")
+        name = path.name
+        if name not in names and len(name) > 5 and name[:4].isdigit() and name[4] == "_":
+            if int(name[:4]) >= len(boards):
+                raise ValueError("PhotoCraft-Artboardindex liegt außerhalb der Auswahl")
+            name = name[5:]
+        selector = names.get(name)
+        if selector is None or selector in result:
+            raise ValueError("PhotoCraft lieferte unerwartete Artboard-Dateien")
+        result[selector] = value
+    return result
+
+
 def exclusive_copy(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".pshl-", dir=target.parent)
     os.close(fd)
     temporary = Path(temporary)
     try:
-        shutil.copyfile(source, temporary)
+        if target.suffix.lower() == ".psd":
+            from .psd_compat import prepare_psd_bytes
+
+            corrected, _ = prepare_psd_bytes(source.read_bytes())
+            temporary.write_bytes(corrected)
+        else:
+            shutil.copyfile(source, temporary)
         reserve = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(reserve)
         try:
-            os.replace(temporary, target)
+            # Windows scanners can briefly hold our newly reserved destination.
+            # Retry only this reservation, never an already existing output.
+            for attempt in range(6):
+                try:
+                    os.replace(temporary, target)
+                    break
+                except PermissionError as exc:
+                    if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 5:
+                        raise
+                    time.sleep(0.1 * (attempt + 1))
         except BaseException:
             target.unlink(missing_ok=True)
             raise
@@ -193,6 +231,25 @@ class Sandbox:
 
     def command(self, name, params=None):
         return self.call("engine.execute", {"command": name, "params": params or {}})
+
+    def save_template(self, target: Path) -> dict:
+        """Save a newly authored PSD through the mandatory text compatibility gate.
+
+        The source document stays in the sandbox. The host destination must be
+        new. Call this for editable template delivery, not raw doc.save copies.
+        """
+        target = Path(target)
+        if target.suffix.lower() != ".psd" or target.exists():
+            raise ValueError("Vorlagenziel muss eine neue PSD-Datei sein")
+        name = "template-" + uuid4().hex + ".psd"
+        result = self.call("doc.save", {"path": name, "format": "psd"})
+        if result.get("warnings"):
+            raise ValueError("PhotoCraft-Speicherwarnung: " + str(result["warnings"]))
+        with tempfile.TemporaryDirectory(prefix="pshl-template-") as directory:
+            draft = Path(directory) / name
+            self.docker("cp", f"{self.name}:/work/out/{name}", draft)
+            exclusive_copy(draft, target)
+        return {"output": str(target), "sha256": file_hash(target), "text_metadata": "checked"}
 
 
 def _operations(job: dict) -> list[dict]:
@@ -401,9 +458,7 @@ def render_group(jobs: list[dict], callback, dry_run: bool = False) -> None:
                 )
             )
             files = result["result"]["files"]
-            expected = {s: f"{directory}/{_filename(b['name'])}.{fmt}" for s, b in selected.items()}
-            if sorted(files) != sorted(expected.values()):
-                raise ValueError("PhotoCraft lieferte unerwartete Artboard-Dateien")
+            expected = _export_paths(files, directory, selected, fmt)
             sandbox.docker("cp", f"{sandbox.name}:{directory}", local / destination)
             return {s: local / destination / PurePosixPath(p).name for s, p in expected.items()}
 

@@ -22,6 +22,11 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="Ebenen und Textformatierung auflisten")
     inspect.add_argument("template")
+    finalize = commands.add_parser(
+        "finalize-psd", help="Native PSD-Textdaten prüfen und bekannte Exportfehler korrigieren"
+    )
+    finalize.add_argument("source")
+    finalize.add_argument("output", help="Neue PSD-Datei; vorhandene Dateien bleiben erhalten")
     queue = commands.add_parser(
         "queue", help="Dauerhafte Vorschau-, Freigabe- und Zeitplanwarteschlange"
     )
@@ -65,6 +70,18 @@ def main(argv=None):
     try:
         if args.command == "inspect":
             result = inspect_psd(args.template)
+        elif args.command == "finalize-psd":
+            from .photocraft import exclusive_copy, file_hash
+
+            source, target = Path(args.source), Path(args.output)
+            if source.suffix.lower() != ".psd" or target.suffix.lower() != ".psd":
+                raise ValueError("Quelle und Ausgabe müssen PSD-Dateien sein")
+            exclusive_copy(source, target)
+            result = {
+                "output": str(target),
+                "sha256": file_hash(target),
+                "text_metadata": "checked",
+            }
         elif args.command == "queue":
             import time
 

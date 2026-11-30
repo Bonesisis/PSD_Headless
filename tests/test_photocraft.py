@@ -53,3 +53,27 @@ def test_export_never_replaces_existing_file(tmp_path):
     assert target.read_bytes() == b"existing"
     assert source.read_bytes() == b"new"
     assert not list(tmp_path.glob(".pshl-*"))
+
+
+def test_export_retries_transient_windows_destination_lock(tmp_path, monkeypatch):
+    import pshl.photocraft as adapter
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"approved bytes")
+    replace = adapter.os.replace
+    calls = []
+
+    def locked_once(src, dst):
+        calls.append(dst)
+        if len(calls) == 1:
+            error = PermissionError("Windows destination temporarily locked")
+            error.winerror = 5
+            raise error
+        replace(src, dst)
+
+    monkeypatch.setattr(adapter.os, "replace", locked_once)
+    monkeypatch.setattr(adapter.time, "sleep", lambda _: None)
+    exclusive_copy(source, target)
+    assert len(calls) == 2
+    assert target.read_bytes() == b"approved bytes"
+    assert not list(tmp_path.glob(".pshl-*"))
